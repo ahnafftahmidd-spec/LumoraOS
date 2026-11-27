@@ -50,8 +50,8 @@ jobs:
                   applicationId = "com.lumora.os"
                   minSdk = 26
                   targetSdk = 34
-                  versionCode = 1
-                  versionName = "1.0"
+                  versionCode = 2
+                  versionName = "2.0"
               }
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
@@ -64,6 +64,9 @@ jobs:
           cat > app/src/main/AndroidManifest.xml <<'LUMORA_EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.EXPAND_STATUS_BAR" />
+              <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
 
               <queries>
                   <intent>
@@ -82,7 +85,8 @@ jobs:
                       android:exported="true"
                       android:launchMode="singleTask"
                       android:excludeFromRecents="true"
-                      android:stateNotNeeded="true">
+                      android:stateNotNeeded="true"
+                      android:windowSoftInputMode="adjustResize">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN" />
                           <category android:name="android.intent.category.HOME" />
@@ -107,130 +111,369 @@ jobs:
           package com.lumora.os
 
           import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.BroadcastReceiver
+          import android.content.Context
           import android.content.Intent
+          import android.content.IntentFilter
           import android.content.pm.PackageManager
+          import android.graphics.Canvas
           import android.graphics.Color
+          import android.graphics.ColorMatrix
+          import android.graphics.ColorMatrixColorFilter
+          import android.graphics.Paint
+          import android.graphics.Typeface
+          import android.graphics.drawable.ColorDrawable
+          import android.graphics.drawable.GradientDrawable
+          import android.net.Uri
+          import android.os.BatteryManager
           import android.os.Bundle
+          import android.provider.Settings
           import android.text.Editable
           import android.text.InputType
+          import android.text.TextUtils
           import android.text.TextWatcher
+          import android.view.GestureDetector
           import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.ViewGroup
           import android.view.WindowManager
+          import android.view.inputmethod.EditorInfo
           import android.widget.*
           import java.security.MessageDigest
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+          import kotlin.math.abs
+
+          data class App(val label: String, val pkg: String)
+
+          // Nothing-style dot-matrix clock
+          class DotView(c: Context) : View(c) {
+              private val g = mapOf(
+                  '0' to "01110 10001 10011 10101 11001 10001 01110",
+                  '1' to "00100 01100 00100 00100 00100 00100 01110",
+                  '2' to "01110 10001 00001 00010 00100 01000 11111",
+                  '3' to "11110 00001 00001 01110 00001 00001 11110",
+                  '4' to "00010 00110 01010 10010 11111 00010 00010",
+                  '5' to "11111 10000 11110 00001 00001 10001 01110",
+                  '6' to "00110 01000 10000 11110 10001 10001 01110",
+                  '7' to "11111 00001 00010 00100 01000 01000 01000",
+                  '8' to "01110 10001 10001 01110 10001 10001 01110",
+                  '9' to "01110 10001 10001 01111 00001 00010 01100",
+                  ':' to "0 0 1 0 1 0 0"
+              )
+              private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+              private fun fmt(): String = SimpleDateFormat(
+                  if (android.text.format.DateFormat.is24HourFormat(context)) "HH:mm" else "hh:mm",
+                  Locale.getDefault()
+              ).format(Date())
+              private var s = fmt()
+              private val tick = object : Runnable {
+                  override fun run() { s = fmt(); requestLayout(); invalidate(); postDelayed(this, 5000) }
+              }
+              override fun onAttachedToWindow() { super.onAttachedToWindow(); post(tick) }
+              override fun onDetachedFromWindow() { removeCallbacks(tick); super.onDetachedFromWindow() }
+              private fun w(ch: Char): Int = g[ch]?.substringBefore(' ')?.length ?: 0
+              private fun cols(): Int { var n = -1; for (ch in s) n += w(ch) + 1; return n }
+              override fun onMeasure(ws: Int, hs: Int) {
+                  val width = MeasureSpec.getSize(ws)
+                  val n = cols()
+                  val cell = if (n > 0) width.toFloat() / n else 0f
+                  setMeasuredDimension(width, (cell * 7).toInt() + 1)
+              }
+              override fun onDraw(cv: Canvas) {
+                  val n = cols()
+                  if (n <= 0) return
+                  val cell = width.toFloat() / n
+                  var x = 0
+                  for (ch in s) {
+                      val rows = g[ch]?.split(" ") ?: continue
+                      for (r in 0 until 7) for (c in rows[r].indices) {
+                          p.color = if (rows[r][c] == '1') Color.WHITE else Color.parseColor("#1E1E1E")
+                          cv.drawCircle((x + c + 0.5f) * cell, (r + 0.5f) * cell, cell * 0.38f, p)
+                      }
+                      x += rows[0].length + 1
+                  }
+              }
+          }
 
           class MainActivity : Activity() {
               private val cfg by lazy { getSharedPreferences("lumora_cfg", MODE_PRIVATE) }
               private val data by lazy { getSharedPreferences("lumora_data", MODE_PRIVATE) }
+              private val RED = Color.parseColor("#D71921")
+              private val DIM = Color.parseColor("#8A8A8A")
+              private val mono = Typeface.MONOSPACE
               private var unlocked = false
+              private var mode = 0 // 0 lock/setup, 1 home, 2 drawer
+              private var showHidden = false
+              private lateinit var gd: GestureDetector
 
               override fun onCreate(b: Bundle?) {
                   super.onCreate(b)
                   window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
+                  window.statusBarColor = Color.BLACK
+                  window.navigationBarColor = Color.BLACK
+                  gd = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+                      override fun onFling(e1: MotionEvent?, e2: MotionEvent, vx: Float, vy: Float): Boolean {
+                          if (mode != 1 || e1 == null) return false
+                          val dy = e2.y - e1.y
+                          val dx = e2.x - e1.x
+                          if (abs(dy) < abs(dx) || abs(vy) < 600f) return false
+                          if (dy < 0) showDrawer() else shade()
+                          return true
+                      }
+                  })
+                  registerReceiver(object : BroadcastReceiver() {
+                      override fun onReceive(c: Context?, i: Intent?) { unlocked = false }
+                  }, IntentFilter(Intent.ACTION_SCREEN_OFF))
               }
 
-              override fun onResume() { super.onResume(); if (unlocked) showHome() else if (cfg.contains("real")) showLock() else showSetup() }
-              override fun onStop() { super.onStop(); unlocked = false }
-              @Deprecated("launcher: ignore back") override fun onBackPressed() {}
+              override fun onResume() {
+                  super.onResume()
+                  if (!unlocked) { if (cfg.contains("real")) showLock() else showSetup() }
+                  else if (mode == 0) showHome()
+              }
+              override fun onNewIntent(intent: Intent?) { super.onNewIntent(intent); if (unlocked) showHome() }
+              override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+                  if (unlocked && ::gd.isInitialized) gd.onTouchEvent(ev)
+                  return super.dispatchTouchEvent(ev)
+              }
+              @Deprecated("launcher") override fun onBackPressed() { if (mode == 2) showHome() }
 
+              // ---------- helpers ----------
               private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+              private fun getList(k: String): List<String> = data.getString(k, "")!!.split(",").filter { it.isNotEmpty() }
+              private fun setList(k: String, l: List<String>) { data.edit().putString(k, l.joinToString(",")).apply() }
               private fun hash(pin: String): String {
                   var salt = cfg.getString("salt", null)
                   if (salt == null) { salt = System.nanoTime().toString() + java.util.UUID.randomUUID(); cfg.edit().putString("salt", salt).apply() }
                   return MessageDigest.getInstance("SHA-256").digest((salt + pin).toByteArray()).joinToString("") { "%02x".format(it) }
               }
-              private fun screen(vararg v: android.view.View): LinearLayout = LinearLayout(this).apply {
-                  orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
-                  setBackgroundColor(Color.parseColor("#0B0D12")); setPadding(dp(24), dp(64), dp(24), dp(24))
-                  v.forEach { addView(it) }
+              private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
+              private fun shade() {
+                  runCatching {
+                      val sb = getSystemService("statusbar")
+                      Class.forName("android.app.StatusBarManager").getMethod("expandNotificationsPanel").invoke(sb)
+                  }
               }
-              private fun text(s: String, size: Float = 16f) = TextView(this).apply { text = s; textSize = size; setTextColor(Color.WHITE) }
-              private fun pinField(hint: String) = EditText(this).apply {
-                  this.hint = hint; setTextColor(Color.WHITE); setHintTextColor(Color.GRAY)
+              private fun <T : View> T.gap(top: Int): T {
+                  layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(top) }
+                  return this
+              }
+              private fun watcher(f: (String) -> Unit) = object : TextWatcher {
+                  override fun afterTextChanged(s: Editable?) { f(s.toString()) }
+                  override fun beforeTextChanged(a: CharSequence?, b: Int, c: Int, d: Int) {}
+                  override fun onTextChanged(a: CharSequence?, b: Int, c: Int, d: Int) {}
+              }
+              private fun outline(color: Int, r: Int) = GradientDrawable().apply {
+                  setColor(Color.TRANSPARENT); setStroke(dp(1), color); cornerRadius = dp(r).toFloat()
+              }
+              private fun tv(s: String, size: Float = 14f, color: Int = Color.WHITE) = TextView(this).apply {
+                  text = s; textSize = size; setTextColor(color); typeface = mono; letterSpacing = 0.08f
+              }
+              private fun btn(s: String, accent: Boolean = false, onClick: () -> Unit) =
+                  tv(s, 14f, if (accent) RED else Color.WHITE).apply {
+                      gravity = Gravity.CENTER; setPadding(dp(24), dp(14), dp(24), dp(14))
+                      background = outline(if (accent) RED else Color.WHITE, 40)
+                      setOnClickListener { onClick() }
+                  }
+              private fun page(vararg v: View) = LinearLayout(this).apply {
+                  orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.BLACK)
+                  setPadding(dp(24), dp(56), dp(24), dp(24)); v.forEach { addView(it) }
+              }
+              private fun pinField(h: String) = EditText(this).apply {
+                  hint = h; setHintTextColor(DIM); setTextColor(Color.WHITE); typeface = mono; textSize = 20f
+                  gravity = Gravity.CENTER; setPadding(0, dp(16), 0, dp(16)); background = outline(DIM, 16)
                   inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
               }
 
-              private fun showSetup() {
-                  val real = pinField("Your PIN (4+ digits)"); val duress = pinField("Duress PIN (different)")
-                  val go = Button(this).apply {
-                      text = "Set up lumoraOS"
-                      setOnClickListener {
-                          val r = real.text.toString(); val d = duress.text.toString()
-                          if (r.length < 4 || d.length < 4 || r == d) { toast("Both PINs need 4+ digits and must differ"); return@setOnClickListener }
-                          cfg.edit().putString("real", hash(r)).putString("duress", hash(d)).apply()
-                          unlocked = true; showHome()
-                      }
+              // ---------- apps ----------
+              private fun apps(): List<App> {
+                  val i = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                  return packageManager.queryIntentActivities(i, PackageManager.MATCH_ALL)
+                      .map { App(it.loadLabel(packageManager).toString(), it.activityInfo.packageName) }
+                      .filter { it.pkg != packageName }.distinctBy { it.pkg }.sortedBy { it.label.lowercase() }
+              }
+              private fun icon(pkg: String, size: Int) = ImageView(this).apply {
+                  runCatching {
+                      val d = packageManager.getApplicationIcon(pkg).mutate()
+                      d.colorFilter = ColorMatrixColorFilter(ColorMatrix().apply { setSaturation(0f) })
+                      setImageDrawable(d)
                   }
-                  setContentView(screen(text("lumoraOS", 28f), text("Set your PIN and duress PIN"), real, duress, go))
+                  layoutParams = LinearLayout.LayoutParams(dp(size), dp(size))
+              }
+              private fun cell(a: App, label: Boolean): LinearLayout = LinearLayout(this).apply {
+                  orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
+                  setPadding(dp(4), dp(10), dp(4), dp(10))
+                  addView(icon(a.pkg, 48))
+                  if (label) addView(tv(a.label, 10f).apply {
+                      maxLines = 1; ellipsize = TextUtils.TruncateAt.END; gravity = Gravity.CENTER
+                      setPadding(0, dp(6), 0, 0)
+                  })
+                  setOnClickListener { packageManager.getLaunchIntentForPackage(a.pkg)?.let { startActivity(it) } }
+                  setOnLongClickListener { menu(a); true }
+              }
+              private fun refresh() { if (mode == 2) showDrawer() else showHome() }
+              private fun menu(a: App) {
+                  val dock = getList("dock")
+                  val hid = getList("hidden")
+                  val items = arrayOf(
+                      if (a.pkg in dock) "Unpin from dock" else "Pin to dock",
+                      if (a.pkg in hid) "Unhide" else "Hide",
+                      "App info", "Uninstall"
+                  )
+                  AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                      .setTitle(a.label)
+                      .setItems(items) { _, i ->
+                          when (i) {
+                              0 -> { setList("dock", if (a.pkg in dock) dock - a.pkg else (dock + a.pkg).takeLast(5)); refresh() }
+                              1 -> { setList("hidden", if (a.pkg in hid) hid - a.pkg else hid + a.pkg); refresh() }
+                              2 -> startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + a.pkg)))
+                              3 -> startActivity(Intent(Intent.ACTION_DELETE, Uri.parse("package:" + a.pkg)))
+                          }
+                      }.show()
+              }
+
+              // ---------- setup & lock ----------
+              private fun showSetup() {
+                  mode = 0
+                  val real = pinField("YOUR PIN (4+)")
+                  val duress = pinField("DURESS PIN (DIFFERENT)")
+                  setContentView(page(
+                      DotView(this),
+                      tv("SET YOUR PINS", 13f, DIM).apply { gravity = Gravity.CENTER }.gap(16),
+                      real.gap(36), duress.gap(12),
+                      btn("SET UP", true) {
+                          val r = real.text.toString(); val d = duress.text.toString()
+                          if (r.length < 4 || d.length < 4 || r == d) toast("4+ digits each, and they must differ")
+                          else {
+                              cfg.edit().putString("real", hash(r)).putString("duress", hash(d)).apply()
+                              unlocked = true; showHome()
+                          }
+                      }.gap(20)
+                  ))
               }
 
               private fun showLock() {
+                  mode = 0
                   val pin = pinField("PIN")
-                  val go = Button(this).apply {
-                      text = "Unlock"
-                      setOnClickListener {
-                          val h = hash(pin.text.toString()); pin.text.clear()
-                          when (h) {
-                              cfg.getString("duress", "") -> { wipeAndSeedDecoy(); unlocked = true; showHome() }
-                              cfg.getString("real", "") -> { unlocked = true; showHome() }
-                              else -> toast("Wrong PIN")
+                  val msg = tv("", 12f, RED).apply { gravity = Gravity.CENTER }
+                  fun go() {
+                      val now = System.currentTimeMillis()
+                      val until = cfg.getLong("until", 0L)
+                      if (now < until) { msg.text = "TRY AGAIN IN " + ((until - now) / 1000 + 1) + "S"; pin.text.clear(); return }
+                      val h = hash(pin.text.toString()); pin.text.clear()
+                      when (h) {
+                          cfg.getString("duress", "") -> { cfg.edit().putInt("fails", 0).apply(); wipeAndSeedDecoy(); unlocked = true; showHome() }
+                          cfg.getString("real", "") -> { cfg.edit().putInt("fails", 0).apply(); unlocked = true; showHome() }
+                          else -> {
+                              val f = cfg.getInt("fails", 0) + 1
+                              cfg.edit().putInt("fails", f).putLong("until", if (f >= 5) now + 30000L * (f - 4) else 0L).apply()
+                              msg.text = "WRONG PIN"
                           }
                       }
                   }
-                  setContentView(screen(text("lumoraOS", 28f), pin, go))
+                  pin.imeOptions = EditorInfo.IME_ACTION_DONE
+                  pin.setOnEditorActionListener { _, _, _ -> go(); true }
+                  setContentView(page(
+                      DotView(this),
+                      tv("lumoraOS", 13f, DIM).apply { gravity = Gravity.CENTER }.gap(16),
+                      pin.gap(48), msg.gap(12), btn("UNLOCK", true) { go() }.gap(16)
+                  ))
               }
 
+              // duress: wipe real data, seed believable fake data
               private fun wipeAndSeedDecoy() {
                   data.edit().clear().commit()
                   filesDir.deleteRecursively(); cacheDir.deleteRecursively()
-                  val installed = apps()
+                  val all = apps()
                   val want = listOf("phone", "messages", "camera", "chrome", "photos", "maps")
-                  val fake = installed.filter { a -> want.any { a.first.lowercase().contains(it) } }.take(5).ifEmpty { installed.take(4) }
-                  data.edit()
-                      .putStringSet("fav", fake.map { it.second }.toSet())
-                      .putString("notes", "Groceries: milk, eggs, bread, coffee\nCall dentist Tuesday\nGym 6pm\nMom's birthday gift ideas")
-                      .commit()
+                  val fake = all.filter { a -> want.any { a.label.lowercase().contains(it) } }.take(5).ifEmpty { all.take(4) }
+                  setList("dock", fake.map { it.pkg })
+                  data.edit().putString("notes", "Groceries: milk, eggs, bread, coffee\nCall dentist Tuesday\nGym 6pm\nMom's birthday gift ideas").apply()
               }
 
-              private fun apps(): List<Pair<String, String>> {
-                  val i = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-                  return packageManager.queryIntentActivities(i, PackageManager.MATCH_ALL)
-                      .map { it.loadLabel(packageManager).toString() to it.activityInfo.packageName }
-                      .filter { it.second != packageName }.distinctBy { it.second }.sortedBy { it.first.lowercase() }
+              // ---------- home ----------
+              private fun batteryDots(): String {
+                  val bm = getSystemService(BATTERY_SERVICE) as BatteryManager
+                  val pct = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY).coerceIn(0, 100)
+                  val f = (pct + 5) / 10
+                  return "●".repeat(f) + "○".repeat(10 - f) + "  " + pct + "%"
               }
 
               private fun showHome() {
-                  val favs = data.getStringSet("fav", emptySet())!!.toMutableSet()
-                  val notes = EditText(this).apply {
-                      setText(data.getString("notes", "")); hint = "Notes"; setTextColor(Color.WHITE); setHintTextColor(Color.GRAY)
-                      addTextChangedListener(object : TextWatcher {
-                          override fun afterTextChanged(s: Editable?) { data.edit().putString("notes", s.toString()).apply() }
-                          override fun beforeTextChanged(a: CharSequence?, b: Int, c: Int, d: Int) {}
-                          override fun onTextChanged(a: CharSequence?, b: Int, c: Int, d: Int) {}
-                      })
-                  }
-                  val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  mode = 1
                   val all = apps()
-                  fun row(label: String, pkg: String) = text(label, 18f).apply {
-                      setPadding(0, dp(10), 0, dp(10))
-                      runCatching { val ic = packageManager.getApplicationIcon(pkg); ic.setBounds(0, 0, dp(36), dp(36)); setCompoundDrawables(ic, null, null, null); compoundDrawablePadding = dp(14) }
-                      setOnClickListener { packageManager.getLaunchIntentForPackage(pkg)?.let { startActivity(it) } }
-                      setOnLongClickListener {
-                          if (!favs.remove(pkg)) favs.add(pkg)
-                          data.edit().putStringSet("fav", favs.toSet()).apply(); showHome(); true
-                      }
+                  val dockApps = getList("dock").mapNotNull { p -> all.find { it.pkg == p } }
+                  val notes = EditText(this).apply {
+                      setText(data.getString("notes", "")); hint = "write something..."
+                      typeface = mono; setTextColor(Color.WHITE); setHintTextColor(DIM); textSize = 14f
+                      background = null; minLines = 3; gravity = Gravity.TOP
+                      addTextChangedListener(watcher { data.edit().putString("notes", it).apply() })
                   }
-                  list.addView(text("Favorites (long-press to pin)", 13f).apply { setTextColor(Color.GRAY) })
-                  all.filter { it.second in favs }.forEach { list.addView(row(it.first, it.second)) }
-                  list.addView(text("All apps", 13f).apply { setTextColor(Color.GRAY); setPadding(0, dp(16), 0, 0) })
-                  all.forEach { list.addView(row(it.first, it.second)) }
-
-                  val clock = TextClock(this).apply { format12Hour = "h:mm"; format24Hour = "HH:mm"; textSize = 48f; setTextColor(Color.WHITE) }
-                  val col = screen(clock, notes, ScrollView(this).apply { addView(list); layoutParams = LinearLayout.LayoutParams(-1, 0, 1f) })
-                  setContentView(col)
+                  val card = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL; background = outline(Color.WHITE, 28)
+                      setPadding(dp(20), dp(16), dp(20), dp(12))
+                      addView(tv("NOTE", 11f, RED)); addView(notes)
+                  }
+                  val dock = LinearLayout(this).apply {
+                      gravity = Gravity.CENTER; background = outline(DIM, 36); setPadding(dp(8), dp(8), dp(8), dp(8))
+                      if (dockApps.isEmpty()) addView(tv("long-press an app to pin it here", 11f, DIM).apply { setPadding(0, dp(16), 0, dp(16)) })
+                      dockApps.forEach { a -> addView(cell(a, false), LinearLayout.LayoutParams(0, -2, 1f)) }
+                  }
+                  val spacer = View(this).apply { layoutParams = LinearLayout.LayoutParams(-1, 0, 1f) }
+                  val date = SimpleDateFormat("EEE d MMM", Locale.getDefault()).format(Date()).uppercase()
+                  setContentView(page(
+                      DotView(this),
+                      tv(date, 13f, DIM).gap(14),
+                      tv(batteryDots(), 12f, RED).gap(6),
+                      card.gap(28),
+                      spacer,
+                      tv("^  SWIPE UP", 10f, DIM).apply { gravity = Gravity.CENTER; setOnClickListener { showDrawer() } }.gap(0),
+                      dock.gap(8)
+                  ))
               }
 
-              private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
+              // ---------- drawer ----------
+              private fun showDrawer(q: String = "") {
+                  mode = 2
+                  val hidden = getList("hidden")
+                  val all = apps()
+                  var shown: List<App> = emptyList()
+                  val adapter = object : BaseAdapter() {
+                      override fun getCount(): Int = shown.size
+                      override fun getItem(p: Int): Any = shown[p]
+                      override fun getItemId(p: Int): Long = p.toLong()
+                      override fun getView(p: Int, v: View?, parent: ViewGroup?): View = cell(shown[p], true)
+                  }
+                  fun filter(s: String) {
+                      shown = all.filter { (showHidden || it.pkg !in hidden) && it.label.contains(s, true) }
+                      adapter.notifyDataSetChanged()
+                  }
+                  val search = EditText(this).apply {
+                      hint = "search apps"; setHintTextColor(DIM); setTextColor(Color.WHITE); typeface = mono; textSize = 16f
+                      setPadding(dp(20), dp(12), dp(20), dp(12)); background = outline(DIM, 28)
+                      setSingleLine(); imeOptions = EditorInfo.IME_ACTION_GO
+                      setText(q); setSelection(q.length)
+                      setOnEditorActionListener { _, _, _ ->
+                          shown.firstOrNull()?.let { a -> packageManager.getLaunchIntentForPackage(a.pkg)?.let { startActivity(it) } }
+                          true
+                      }
+                  }
+                  filter(q)
+                  search.addTextChangedListener(watcher { filter(it) })
+                  val tog = tv(if (showHidden) "HIDDEN: SHOWN" else "HIDDEN: OFF", 11f, RED).apply {
+                      setOnClickListener { showHidden = !showHidden; showDrawer(search.text.toString()) }
+                  }
+                  val grid = GridView(this).apply {
+                      numColumns = 4; verticalSpacing = dp(4); selector = ColorDrawable(Color.TRANSPARENT)
+                      this.adapter = adapter
+                      layoutParams = LinearLayout.LayoutParams(-1, 0, 1f).also { it.topMargin = dp(12) }
+                  }
+                  setContentView(page(search, tog.gap(10), grid))
+              }
           }
           LUMORA_EOF
           cat > app/src/main/java/com/lumora/os/SetupActivity.kt <<'LUMORA_EOF'
@@ -254,7 +497,7 @@ jobs:
                   val btn = Button(this).apply { text = "Set as launcher"; setOnClickListener { setLauncher() } }
                   setContentView(LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
-                      setPadding(48, 48, 48, 48); setBackgroundColor(Color.parseColor("#0B0D12"))
+                      setPadding(48, 48, 48, 48); setBackgroundColor(Color.BLACK)
                       addView(title); addView(sub); addView(btn)
                   })
               }
