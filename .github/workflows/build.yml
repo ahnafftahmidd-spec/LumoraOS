@@ -88,6 +88,16 @@ jobs:
                           <category android:name="android.intent.category.DEFAULT" />
                       </intent-filter>
                   </activity>
+
+                  <activity
+                      android:name=".SetupActivity"
+                      android:exported="true"
+                      android:label="lumoraOS">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
               </application>
           </manifest>
           LUMORA_EOF
@@ -220,6 +230,44 @@ jobs:
               }
 
               private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
+          }
+          LUMORA_EOF
+          cat > app/src/main/java/com/lumora/os/SetupActivity.kt <<'LUMORA_EOF'
+          package com.lumora.os
+
+          import android.app.Activity
+          import android.app.role.RoleManager
+          import android.content.Intent
+          import android.graphics.Color
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.widget.*
+
+          class SetupActivity : Activity() {
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  val title = TextView(this).apply { text = "lumoraOS"; textSize = 32f; setTextColor(Color.WHITE); gravity = Gravity.CENTER }
+                  val sub = TextView(this).apply { text = "Tap the button, then choose lumoraOS as your Home app."; setTextColor(Color.LTGRAY); gravity = Gravity.CENTER; setPadding(0, 24, 0, 48) }
+                  val btn = Button(this).apply { text = "Set as launcher"; setOnClickListener { setLauncher() } }
+                  setContentView(LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
+                      setPadding(48, 48, 48, 48); setBackgroundColor(Color.parseColor("#0B0D12"))
+                      addView(title); addView(sub); addView(btn)
+                  })
+              }
+
+              private fun setLauncher() {
+                  if (Build.VERSION.SDK_INT >= 29) {
+                      val rm = getSystemService(RoleManager::class.java)
+                      if (rm.isRoleAvailable(RoleManager.ROLE_HOME) && !rm.isRoleHeld(RoleManager.ROLE_HOME)) {
+                          startActivityForResult(rm.createRequestRoleIntent(RoleManager.ROLE_HOME), 1)
+                          return
+                      }
+                  }
+                  startActivity(Intent(Settings.ACTION_HOME_SETTINGS))
+              }
           }
           LUMORA_EOF
       - name: Build APK
